@@ -22,32 +22,68 @@ const adminRoutes = require("./routes/adminRoutes");
 const bcrypt = require("bcryptjs");
 const User = require("./models/User");
 
-// Database connection
-mongoose
-  .connect(mongoURL)
-  .then(async () => {
+// Database connection with automatic retry
+let lastDbError = null;
+let adminSeeded = false;
+let reconnectTimer = null;
+
+async function connectDB() {
+  if (mongoose.connection.readyState === 1 || mongoose.connection.readyState === 2) {
+    return;
+  }
+  if (!mongoURL) {
+    lastDbError = "MongoDB_URL / MONGO_URL environment variable is not set";
+    console.error("Database connection failed:", lastDbError);
+    return;
+  }
+  try {
+    await mongoose.connect(mongoURL, { serverSelectionTimeoutMS: 10000 });
+    lastDbError = null;
     console.log("MongoDB connected");
-    try {
-      const adminExists = await User.findOne({ role: "admin" });
-      if (!adminExists) {
-        const hashedPassword = await bcrypt.hash("admin1234", 10);
-        await User.create({
-          name: "System Admin",
-          username: "admin",
-          email: "admin@petcare.com",
-          password: hashedPassword,
-          phone: "01700000001",
-          location: "Dhaka",
-          role: "admin",
-          isApproved: true
-        });
-        console.log("✅ Auto Seeded System Admin User");
+    if (!adminSeeded) {
+      adminSeeded = true;
+      try {
+        const adminExists = await User.findOne({ role: "admin" });
+        if (!adminExists) {
+          const hashedPassword = await bcrypt.hash("admin1234", 10);
+          await User.create({
+            name: "System Admin",
+            username: "admin",
+            email: "admin@petcare.com",
+            password: hashedPassword,
+            phone: "01700000001",
+            location: "Dhaka",
+            role: "admin",
+            isApproved: true
+          });
+          console.log("✅ Auto Seeded System Admin User");
+        }
+      } catch (err) {
+        console.error("Auto seeding failed:", err);
       }
-    } catch (err) {
-      console.error("Auto seeding failed:", err);
     }
-  })
-  .catch((error) => console.log("Database connection failed:", error));
+  } catch (error) {
+    lastDbError = error.message;
+    console.log("Database connection failed:", error.message);
+    if (!reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectDB();
+      }, 10000);
+    }
+  }
+}
+
+mongoose.connection.on("disconnected", () => {
+  if (!reconnectTimer) {
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectDB();
+    }, 10000);
+  }
+});
+
+connectDB();
 
 // Frontend CORS configuration (permissive for dev)
 app.use(
@@ -227,9 +263,27 @@ app.get("/api/seed-products-secret-xyz", async (req, res) => {
   }
 });
 
+// Health check endpoint
+app.get("/api/health", (req, res) => {
+  const isConnected = mongoose.connection.readyState === 1;
+  return res.status(isConnected ? 200 : 503).json({
+    ok: isConnected,
+    dbState: mongoose.connection.readyState,
+    hasMongoUrl: Boolean(mongoURL),
+    dbError: isConnected ? null : lastDbError
+  });
+});
+
 // Secret route to check DB contents
 app.get("/api/check-db", async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: "Database not connected",
+        dbState: mongoose.connection.readyState,
+        dbError: lastDbError
+      });
+    }
     const Pet = require("./models/Pet");
     const Booking = require("./models/Booking");
     const pets = await Pet.find({});
